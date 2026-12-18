@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <stddef.h>
 #include <sys/mman.h>
 #include <stdint.h>
 #include <string.h>
@@ -11,12 +12,32 @@
 #define SL_SIZE 4
 #define POOL_SIZE (1 << 20)
 
-typedef struct BlockHeader {
+typedef union BlockHeader BlockHeader;
+
+typedef struct FreeBlockHeader {
     uint32_t size;
-    struct BlockHeader* prev;
-    struct BlockHeader* next;
     bool isFree;
-} BlockHeader;
+    BlockHeader* prev;
+    BlockHeader* next;
+} FreeBlockHeader;
+
+typedef struct UserPointerHeader {
+    uint32_t size;
+    char padding[12];
+    void* ptr;
+} UserPointerHeader;
+
+union BlockHeader {
+    FreeBlockHeader free;       // To be used when block is free
+    UserPointerHeader claimed;  // To be used when block is claimed
+};
+
+typedef struct BlockFooter {
+    /* Block size is a multiple of 16, so the low 4 bits are 0. Bit 0 holds isFree. */
+    uint32_t _size;
+} BlockFooter;
+
+
 
 typedef struct TlsfGlobal {
     char* pool;
@@ -41,7 +62,7 @@ TlsfGlobal tlsf;
 
 int tlsf_init(void)
 {
-    assert(POOL_SIZE > 2 * sizeof(BlockHeader));
+    assert(POOL_SIZE > sizeof(BlockHeader) + sizeof(BlockFooter));
 
     if (NULL != tlsf.pool && MAP_FAILED != (void *)tlsf.pool)
     {
@@ -64,10 +85,10 @@ int tlsf_init(void)
     memset(tlsf.free_grid, 0, sizeof(tlsf.free_grid));
 
     BlockHeader *pPoolHeader = pool;
-    pPoolHeader->size = POOL_SIZE;
-    pPoolHeader->next = NULL;
-    pPoolHeader->prev = NULL;
-    pPoolHeader->isFree = true;
+    pPoolHeader->free.size = POOL_SIZE;
+    pPoolHeader->free.next = NULL;
+    pPoolHeader->free.prev = NULL;
+    pPoolHeader->free.isFree = true;
     insert_free_block(pPoolHeader);
     return 0;
 }
@@ -107,26 +128,51 @@ uint64_t align(uint64_t x)
     return (x + 15) & ~15;
 }
 
+static BlockFooter* footerFromHeader(BlockHeader* header)
+{
+    return (BlockFooter*)((char*)header + header->free.size - sizeof(BlockFooter));
+}
+
+static uint32_t footerSize(const BlockFooter* footer)
+{
+    return footer->_size & ~1u;
+}
+
+static bool footerIsFree(const BlockFooter* footer)
+{
+    return 0 != (footer->_size & 1u);
+}
+
+static void writeBlockFooter(BlockFooter* footer, BlockHeader* header)
+{
+    footer->_size = header->free.size | (header->free.isFree ? 1u : 0u);
+}
+
+static bool isFooterInPoolRange(BlockFooter* pFooter)
+{
+    return (char*)tlsf.pool <= (char*)pFooter
+    && (char*)(pFooter + 1) <= (char*)tlsf.pool + tlsf.poolSize;
+}
+
 void insert_free_block(BlockHeader* block)
 {
     uint32_t fl = 0, sl = 0;
-    getLayerIndicesFromBlockSize(block->size, &fl, &sl);
-    block->prev = NULL;
-    block->next = tlsf.free_grid[fl][sl];
+    getLayerIndicesFromBlockSize(block->free.size, &fl, &sl);
+    block->free.prev = NULL;
+    block->free.next = tlsf.free_grid[fl][sl];
     if (NULL != tlsf.free_grid[fl][sl])
     {
-        tlsf.free_grid[fl][sl]->prev = block;
+        tlsf.free_grid[fl][sl]->free.prev = block;
     }
     tlsf.free_grid[fl][sl] = block;
 
-    block->isFree = true;
+    block->free.isFree = true;
 
     // update bitmaps
     tlsf.firstLayerBitmap |= 1u << fl;
     tlsf.secondLayerBitmap[fl] |= 1u << sl;
 
-    BlockHeader* pFooter = (BlockHeader*)((char*)block + block->size - sizeof(BlockHeader));
-    memcpy(pFooter, block, sizeof(BlockHeader));
+    writeBlockFooter(footerFromHeader(block), block);
 }
 
 /* Return smallest size a block in free_grid[fl][sl] can have */
@@ -215,15 +261,15 @@ BlockHeader* findLargeEnoughFreeBlock(
 
 void* tlsf_malloc(uint32_t n)
 {
-    /* User asked for n payload bytes. Block must also hold the header and footer */
-    uint32_t need = (uint32_t)align(n + 2*sizeof(BlockHeader));
+    /* n payload bytes, plus the bytes before claimed.ptr, plus the footer */
+    uint32_t need = (uint32_t)align(n + offsetof(UserPointerHeader, ptr) + sizeof(BlockFooter));
 
     /* First band whose every block is >= need */
     uint32_t found_fl = 0, found_sl = 0;
     /* Get first free block */
     BlockHeader* pClaimedHeader = findLargeEnoughFreeBlock(
         need, &found_fl, &found_sl);
-    BlockHeader* pClaimedFooter;
+    BlockFooter* pClaimedFooter;
     if (NULL == pClaimedHeader)  
     {
         return NULL;
@@ -240,77 +286,72 @@ void* tlsf_malloc(uint32_t n)
 
     Otherwise, our claimed free block will keep its entire original size, with no leftover (leftover would be too small anyway) 
     */
-    if (pClaimedHeader->size - need >= 2 * sizeof(BlockHeader))
+    if (pClaimedHeader->free.size - need >= sizeof(BlockHeader) + sizeof(BlockFooter))
     {
         /* Start leftover past the <need> bytes we kept */
         BlockHeader* pTailHeader = (BlockHeader*)((char*)pClaimedHeader + need);
-        
-        pClaimedFooter = pTailHeader - 1;
+
+        pClaimedFooter = (BlockFooter*)pTailHeader - 1;
 
         // Populate info of new tail
-        pTailHeader->size = pClaimedHeader->size - need;
-        pTailHeader->prev = NULL;
-        pTailHeader->next = NULL;
-        pTailHeader->isFree = true;
-        pClaimedHeader->size = need;    // update our size
-        
-        // Copy tail header into its footer
-        BlockHeader* pTailFooter = (BlockHeader*)((char*)pTailHeader + pTailHeader->size - sizeof(BlockHeader));
-        memcpy(pTailFooter, pTailHeader, sizeof(BlockHeader));   // add footer
-        
+        pTailHeader->free.size = pClaimedHeader->free.size - need;
+        pTailHeader->free.prev = NULL;
+        pTailHeader->free.next = NULL;
+        pTailHeader->free.isFree = true;
+        pClaimedHeader->free.size = need;    // update our size
+
         // Register the new tail
         insert_free_block(pTailHeader);
     }
     else
     {
-        pClaimedFooter = (BlockHeader*)((char*)pClaimedHeader + pClaimedHeader->size - sizeof(BlockHeader));
+        pClaimedFooter = footerFromHeader(pClaimedHeader);
     }
 
-    // Copy our header into the newly created footer
-    memcpy(pClaimedFooter, pClaimedHeader, sizeof(BlockHeader));
+    writeBlockFooter(pClaimedFooter, pClaimedHeader);
         
 
-    /* Caller gets the payload, which starts after the header */
-    return (char*)pClaimedHeader + sizeof(BlockHeader);
+    /* User pointer is claimed.ptr, inside the header. */
+    return &pClaimedHeader->claimed.ptr;
 }
 
 void* tlsf_realloc(void *ptr, uint32_t newSize)
 {
-    BlockHeader* pCurrHeader = (BlockHeader*)((char*)ptr - sizeof(BlockHeader));
-    uint32_t need = (uint32_t)align(newSize + 2 * sizeof(BlockHeader));
+    /* ptr is claimed.ptr, inside the header. */
+    BlockHeader* pCurrHeader = (BlockHeader*)((char*)ptr - offsetof(UserPointerHeader, ptr));
+    uint32_t need = (uint32_t)align(newSize + offsetof(UserPointerHeader, ptr) + sizeof(BlockFooter));
 
-    if (need == pCurrHeader->size)   // No resize, do nothing
+    if (need == pCurrHeader->free.size)   // No resize, do nothing
     {
         return ptr;
     }
 
-    BlockHeader* pCurrFooter = (BlockHeader*)((char*)pCurrHeader + pCurrHeader->size - sizeof(BlockHeader));
+    BlockFooter* pCurrFooter = footerFromHeader(pCurrHeader);
 
     /* Is this a shrinking resize? */
-    if (need < pCurrHeader->size)
+    if (need < pCurrHeader->free.size)
     {
         /* 
         Break current block into two: kept block (newSize)
         and a tail block */
 
         // Is the leftover tail block big enough to be a new block?
-        if (pCurrHeader->size - need >= 2 * sizeof(BlockHeader))
+        if (pCurrHeader->free.size - need >= sizeof(BlockHeader) + sizeof(BlockFooter))
         {
             // Set up tail block
             BlockHeader* pTailHeader = (BlockHeader*)((char*)pCurrHeader + need);
-            pTailHeader->size = pCurrHeader->size - need;
-            pTailHeader->prev = NULL;
-            pTailHeader->next = NULL;
-            pTailHeader->isFree = true;
-            BlockHeader* pTailFooter = (BlockHeader*)((char*)pTailHeader + pTailHeader->size - sizeof(BlockHeader));
-            memcpy(pTailFooter, pTailHeader, sizeof(BlockHeader));
+            pTailHeader->free.size = pCurrHeader->free.size - need;
+            pTailHeader->free.prev = NULL;
+            pTailHeader->free.next = NULL;
+            pTailHeader->free.isFree = true;
+            writeBlockFooter(footerFromHeader(pTailHeader), pTailHeader);
 
-            // Update current block
-            BlockHeader* pCurrFooter = (BlockHeader*)((char*)pCurrHeader + need - sizeof(BlockHeader));
-            pCurrHeader->size = need;
-            memcpy(pCurrFooter, pCurrHeader, sizeof(BlockHeader));
+            // Update current block. Its footer is immediately before the tail.
+            pCurrHeader->free.size = need;
+            writeBlockFooter((BlockFooter*)pTailHeader - 1, pCurrHeader);
         
-            tlsf_free(pTailHeader + 1);
+            /* Tail's user pointer is its claimed.ptr, not the byte after the header. */
+            tlsf_free(&pTailHeader->claimed.ptr);
         }
         else
         {
@@ -322,38 +363,36 @@ void* tlsf_realloc(void *ptr, uint32_t newSize)
         /* Check if we can simply carve out of right neighbour 
         (right neighbour leftover becomes 'tail')
         */
-        BlockHeader* pRightHeader = pCurrFooter + 1;
+        /* Right header begins immediately after this block's footer. */
+        BlockHeader* pRightHeader = (BlockHeader*)(pCurrFooter + 1);
         if (true == isHeaderInPoolRange(pRightHeader) 
-            && true == pRightHeader->isFree
-            && need <= pCurrHeader->size + pRightHeader->size)
+            && true == pRightHeader->free.isFree
+            && need <= pCurrHeader->free.size + pRightHeader->free.size)
         {
-            uint32_t leftover = pCurrHeader->size + pRightHeader->size - need;
+            uint32_t leftover = pCurrHeader->free.size + pRightHeader->free.size - need;
             // Move right free neighbour to possibly new free grid position
             uint32_t fl, sl;
-            getLayerIndicesFromBlockSize(pRightHeader->size, &fl, &sl);
+            getLayerIndicesFromBlockSize(pRightHeader->free.size, &fl, &sl);
             popBlockHeaderNode(fl, sl, pRightHeader);
-            BlockHeader* pRightFooter = (BlockHeader*)((char*)pRightHeader + pRightHeader->size - sizeof(BlockHeader));
+            BlockFooter* pRightFooter = footerFromHeader(pRightHeader);
 
             // We can carve out of right, but keep it as a free block
-            if (leftover >= 2 * sizeof(BlockHeader))
+            if (leftover >= sizeof(BlockHeader) + sizeof(BlockFooter))
             {
                 // Change right neighbour (becomes 'tail'), now that we've carved it
                 BlockHeader* pNewRightHeader = (BlockHeader*)((char*)pCurrHeader + need);
-                pNewRightHeader->size = leftover;
-                memcpy(pRightFooter, pNewRightHeader, sizeof(BlockHeader));
-                
+                pNewRightHeader->free.size = leftover;
                 insert_free_block(pNewRightHeader);
 
-                // Update current block
-                pCurrHeader->size = need;
-                BlockHeader* pNewCurrFooter = (BlockHeader*)((char*)pCurrHeader + need - sizeof(BlockHeader));
-                memcpy(pNewCurrFooter, pCurrHeader, sizeof(BlockHeader));
+                // Update current block. Its footer is immediately before the new right header.
+                pCurrHeader->free.size = need;
+                writeBlockFooter((BlockFooter*)pNewRightHeader - 1, pCurrHeader);
             
             }
             else    // Carve would leave right neighbour too small. Merge with right neighbour completely
             {
-                pCurrHeader->size = pCurrHeader->size + pRightHeader->size;
-                memcpy(pRightFooter, pCurrHeader, sizeof(BlockHeader));
+                pCurrHeader->free.size = pCurrHeader->free.size + pRightHeader->free.size;
+                writeBlockFooter(pRightFooter, pCurrHeader);
             }
         }
         else
@@ -365,11 +404,12 @@ void* tlsf_realloc(void *ptr, uint32_t newSize)
                 return NULL;
             }
 
-            // Copy bytes over
-            memcpy(pNewlyClaimedSpace, pCurrHeader + 1, pCurrHeader->size - 2 * sizeof(BlockHeader));
+            /* Copy the old payload, from claimed.ptr up to the footer. */
+            memcpy(pNewlyClaimedSpace, &pCurrHeader->claimed.ptr,
+                pCurrHeader->free.size - offsetof(UserPointerHeader, ptr) - sizeof(BlockFooter));
 
-            // Free this region
-            tlsf_free(pCurrHeader + 1);
+            /* Old block's user pointer is its claimed.ptr. */
+            tlsf_free(&pCurrHeader->claimed.ptr);
 
             return pNewlyClaimedSpace;
         }
@@ -385,57 +425,54 @@ void tlsf_free(void *ptr)
         return;
     }
 
-    /* Find header associated with this region */
-    BlockHeader* pCurrHeader = (BlockHeader*)((char *)ptr - sizeof(BlockHeader));
-    BlockHeader* pCurrFooter = (BlockHeader*)((char*)pCurrHeader + pCurrHeader->size - sizeof(BlockHeader));
+    /* ptr is claimed.ptr, inside the header. */
+    BlockHeader* pCurrHeader = (BlockHeader*)((char *)ptr - offsetof(UserPointerHeader, ptr));
+    BlockFooter* pCurrFooter = footerFromHeader(pCurrHeader);
     /* 
     If left or right are free, we should merge 
     into a new, combined free block.
     Initialize new block assuming it's only the current block
     */
     BlockHeader* pNewHeader = pCurrHeader;
-    BlockHeader* pNewFooter = pCurrFooter;
-    uint32_t newSize = pCurrHeader->size;
-    
-    BlockHeader* pLeftFooter = pCurrHeader - 1;
-    if (true == isHeaderInPoolRange(pLeftFooter) 
-        && true == pLeftFooter->isFree)
+    uint32_t newSize = pCurrHeader->free.size;
+
+    /* Left footer is the BlockFooter immediately before this header. */
+    BlockFooter* pLeftFooter = (BlockFooter*)pCurrHeader - 1;
+    if (true == isFooterInPoolRange(pLeftFooter)
+        && true == footerIsFree(pLeftFooter))
     {
-        BlockHeader* pLeftHeader = (BlockHeader*)((char*)pCurrHeader - pLeftFooter->size); 
+        BlockHeader* pLeftHeader = (BlockHeader*)((char*)pCurrHeader - footerSize(pLeftFooter));
         assert(true == isHeaderInPoolRange(pLeftHeader));
-        
+
         uint32_t fl, sl;
-        getLayerIndicesFromBlockSize(pLeftHeader->size, &fl, &sl);
+        getLayerIndicesFromBlockSize(pLeftHeader->free.size, &fl, &sl);
         popBlockHeaderNode(fl, sl, pLeftHeader);
-        
+
         pNewHeader = pLeftHeader;
-        newSize += pLeftHeader->size;
+        newSize += pLeftHeader->free.size;
     }
-    
 
-    BlockHeader* pRightHeader = pCurrFooter + 1;
+    /* Right header begins immediately after this block's footer. */
+    BlockHeader* pRightHeader = (BlockHeader*)(pCurrFooter + 1);
 
-    if (true == isHeaderInPoolRange(pRightHeader) 
-        && true == pRightHeader->isFree)
+    if (true == isHeaderInPoolRange(pRightHeader)
+        && true == pRightHeader->free.isFree)
     {
-        BlockHeader* pRightFooter = (BlockHeader*)((char*)pRightHeader + pRightHeader->size - sizeof(BlockHeader)); 
-        assert(true == isHeaderInPoolRange(pRightFooter));
-        
+        BlockFooter* pRightFooter = footerFromHeader(pRightHeader);
+        assert(true == isFooterInPoolRange(pRightFooter));
+
         uint32_t fl, sl;
-        getLayerIndicesFromBlockSize(pRightHeader->size, &fl, &sl);
+        getLayerIndicesFromBlockSize(pRightHeader->free.size, &fl, &sl);
         popBlockHeaderNode(fl, sl, pRightHeader);
-        
-        pNewFooter = pRightFooter;
-        newSize += pRightFooter->size;
+
+        newSize += footerSize(pRightFooter);
     }
 
     /* Update new block info */
-    pNewHeader->size = newSize;
-    pNewHeader->isFree = true;
-    pNewHeader->prev = NULL; 
-    pNewHeader->next = NULL;
-
-    memcpy(pNewFooter, pNewHeader, sizeof(BlockHeader));
+    pNewHeader->free.size = newSize;
+    pNewHeader->free.isFree = true;
+    pNewHeader->free.prev = NULL;
+    pNewHeader->free.next = NULL;
 
     insert_free_block(pNewHeader);
 }
@@ -447,16 +484,16 @@ Assumes <node> is an element of the list
 */
 void popBlockHeaderNode( uint32_t fl, uint32_t sl, BlockHeader* node)
 {
-    node->isFree = false;
+    node->free.isFree = false;
 
     /* Is this node the head? */
-    if (NULL == node->prev)
+    if (NULL == node->free.prev)
     {
-        tlsf.free_grid[fl][sl] = node->next;
+        tlsf.free_grid[fl][sl] = node->free.next;
         
-        if (NULL != node->next)
+        if (NULL != node->free.next)
         {
-            node->next->prev = NULL;
+            node->free.next->free.prev = NULL;
         }
         else // Grid is empty now
         {
@@ -468,17 +505,17 @@ void popBlockHeaderNode( uint32_t fl, uint32_t sl, BlockHeader* node)
             }
         }
         
-        node->next = NULL;
+        node->free.next = NULL;
         return;
     }
 
     /* a - node - b becomes a - b */
-    node->prev->next = node->next;
+    node->free.prev->free.next = node->free.next;
 
     /* Is this node not the tail? */
-    if (NULL != node->next)
+    if (NULL != node->free.next)
     {
-        node->next->prev = node->prev;
+        node->free.next->free.prev = node->free.prev;
     }
 
     return;

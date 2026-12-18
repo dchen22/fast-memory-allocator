@@ -16,6 +16,9 @@ $(BUILD)/test-malloc: $(BUILD)/test-malloc.o $(BUILD)/tlsf.o | $(BUILD)
 $(BUILD)/test-realloc: $(BUILD)/test-realloc.o $(BUILD)/tlsf.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
+$(BUILD)/bench-fragmented: $(BUILD)/bench-fragmented.o $(BUILD)/tlsf.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^
+
 $(BUILD)/main.o: src/main.c src/tlsf.h | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -28,10 +31,13 @@ $(BUILD)/test-malloc.o: tests/test-malloc.c src/tlsf.h | $(BUILD)
 $(BUILD)/test-realloc.o: tests/test-realloc.c src/tlsf.h | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+$(BUILD)/bench-fragmented.o: tests/bench-fragmented.c src/tlsf.h | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
-test: $(BUILD)/test-malloc $(BUILD)/test-realloc
+test: $(BUILD)/test-malloc $(BUILD)/test-realloc $(BUILD)/bench-fragmented
 
 clean:
 	rm -rf $(BUILD)
