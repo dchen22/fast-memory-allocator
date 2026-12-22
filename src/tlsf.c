@@ -96,7 +96,7 @@ int tlsf_init(void)
 void getLayerIndicesFromBlockSize(
     uint32_t size, uint32_t* firstLayerIndex, uint32_t* secondLayerIndex)
 {
-    /* size 0 has no log; treat as the smallest bucket */
+    /* size 0 has no log. treat as the smallest bucket */
     if (0 == size)
     {
         *firstLayerIndex = 0;
@@ -104,18 +104,14 @@ void getLayerIndicesFromBlockSize(
         return;
     }
 
-    /* first layer: floor(log2(size)).
-       size in [2^fl, 2^{fl+1}), e.g. 50 -> fl 5 -> row [32, 64). */
-    uint32_t fl = 0;
-    uint32_t sz = size;
-    while (sz > 1)
-    {
-        sz >>= 1;
-        fl++;
-    }
+    /* 
+    first layer: floor(log2(size)).
+    size in [2^fl, 2^{fl+1}), e.g. 50 -> fl 5 -> row [32, 64). */
+    uint32_t fl = 31u - (uint32_t)__builtin_clz(size);
 
-    /* second layer: split [2^fl, 2^{fl+1}) into SL_SIZE equal bands.
-       sl = how far we are into that range, scaled to 0 .. SL_SIZE-1. */
+    /* 
+    second layer: split [2^fl, 2^{fl+1}) into SL_SIZE equal bands.
+    sl = how far we are into that range, scaled to 0 .. SL_SIZE-1. */
     uint32_t range_start = 1u << fl;
     uint32_t sl = (uint32_t)(((uint64_t)(size - range_start) * SL_SIZE) >> fl);
 
@@ -230,7 +226,8 @@ BlockHeader* findLargeEnoughFreeBlock(
         }
     }
 
-    /* Check if the safe band's row has a free block, starting
+    /* 
+    Check if the safe band's row has a free block, starting
     at the free band
     */
     for (uint32_t i = sl; i < SL_SIZE; i++)
@@ -243,7 +240,8 @@ BlockHeader* findLargeEnoughFreeBlock(
         }
     }
 
-    /* Safe band row doesn't have free block. 
+    /* 
+    Safe band row doesn't have free block. 
     Do bitmap search to find next row with a free block */
     uint32_t flMask = (~((1u << fl) - 1)) << 1; // only bits after fl-th bit 
     uint32_t firstLayerBitmapMasked = tlsf.firstLayerBitmap & flMask;    
@@ -278,7 +276,8 @@ void* tlsf_malloc(uint32_t n)
     /* Pop this free block */
     popBlockHeaderNode(found_fl, found_sl, pClaimedHeader);
 
-    /* Split: 
+    /* 
+    Split: 
     We claim <need> bytes from the free block. Is the leftover large
     enough to file as a new free block? 
 
